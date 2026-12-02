@@ -18,7 +18,7 @@ No existing player gave me all three, so I built Dance Teacher’s Pet: a simple
 
 ## What it does
 
-Plays MP3, FLAC and WAV files in a single window. The window shows the current track (title, track N of M, elapsed/total time) with a loudness graph that doubles as a draggable seek slider, play/pause, a continuous-playback toggle, a skip-silence toggle, two "dancer" buttons (1.30 and 3.00), a remove-played-tracks toggle, a volume slider and the play list. Add files or folders from the window or on the command line (`DanceTeachersPet [file-or-folder ...]`), click a track to play it, and shuffle or clear the list.
+Plays MP3, FLAC and WAV files in a single window. The window shows the current track (title, track N of M, elapsed/total time) with a loudness graph that doubles as a draggable seek slider, play/pause, a continuous-playback toggle, a skip-silence toggle, two "dancer" buttons (1.30 and 3.00), a remove-played-tracks toggle, a volume slider and the play list. Add files or folders from the window or on the command line (`DanceTeachersPet [file-or-folder-or-playlist ...]`), click a track to play it, and shuffle, clear, save or load the list.
 
 It is also a working example of combining [zigui](https://github.com/ddalcu/zigui) (UI), [dr_libs](https://github.com/mackron/dr_libs) (decoding) and [zoto](https://github.com/braheezy/zoto) (audio output) in one program.
 
@@ -79,6 +79,7 @@ zig build run -- "C:\Users\you\Music"
 * Adding files to an empty list selects the first track and shows its graph (paused). When a track ends with continuous playback off, the next track is loaded the same way.
 * **Random** shuffles the play list, stops any current playback and cues the first track of the new order; press play to start it.
 * **Add files…** / **Add folder…** add audio files (a folder adds the supported files in it). **Clear** empties the play list.
+* **Save…** writes the play list to an M3U8 file; **Load…** replaces the list with the tracks of an M3U8 or M3U file (UTF-8 only) and cues the first one. Tracks in or below the play list file's folder are saved with relative paths, so that folder can be moved as a whole. Missing or unsupported entries are skipped. Only the tracks and their order are saved. With the trash button on, played tracks are already gone from the list, so save before you start playing.
 * **Volume** slider on the right.
 * Errors (unreadable files, a missing audio device, a failed seek) show in the status bar instead of crashing the player.
 
@@ -118,9 +119,10 @@ Dance-Teacher-s-Pet/
 │   ├── waveform.zig     # pure loudness-graph analysis
 │   ├── icons.zig        # embedded button icon (src/icons/silence.rgba)
 │   ├── transport.zig    # pure track-end decision logic
+│   ├── m3u.zig          # pure play list (M3U / M3U8) reading and writing
 │   └── util.zig         # pure helpers (file names, path order, time split)
 ├── tools/gen_icons.ps1  # regenerates the embedded icon (not needed to build)
-├── tests/               # unit tests for decoder, transport, util and waveform
+├── tests/               # unit tests for decoder, m3u, transport, util and waveform
 ├── third_party/zoto/    # vendored, patched zoto (changes in PATCHES.md)
 ├── .github/workflows/   # CI: build, test, and publish releases from main
 ├── build.zig            # build script and options
