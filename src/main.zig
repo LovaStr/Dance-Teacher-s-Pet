@@ -16,6 +16,7 @@ const transport = @import("transport.zig");
 const waveform = @import("waveform.zig");
 const loudness = @import("loudness.zig");
 const icons = @import("icons.zig");
+const m3u = @import("m3u.zig");
 const Audio = @import("audio.zig").Audio;
 
 const sdl = app.c;
@@ -39,11 +40,11 @@ inline fn colors() zigui.Palette {
 /// numeric type a zigui modifier expects.
 const layout = struct {
     /// Initial and minimum window size.
-    const window_w = 720;
+    const window_w = 760;
     const window_h = 720;
-    /// Narrower than this the control row (six buttons and the volume slider)
-    /// no longer fits.
-    const window_min_w = 640;
+    /// Narrower than this the play list header (its title and six buttons) no
+    /// longer fits.
+    const window_min_w = 760;
     const window_min_h = 480;
 
     /// Left/right margin shared by the control strip, headers, rows and status bar.
@@ -149,6 +150,8 @@ const AppState = struct {
     ended_at: ?u64 = null,
     status_buf: [320]u8 = undefined,
     status_len: usize = 0,
+    /// Play list entries skipped (missing or unsupported) since this was last reset.
+    skipped: usize = 0,
 
     fn status(self: *const AppState) []const u8 {
         return self.status_buf[0..self.status_len];
@@ -178,6 +181,8 @@ const AddError = error{
     NotFound,
     /// The folder exists but its contents could not be listed.
     FolderUnreadable,
+    PlaylistUnreadable,
+    PlaylistNotUtf8,
 };
 
 /// A user-facing sentence for `err` (decoder errors are described by the decoder).
@@ -185,6 +190,8 @@ fn describeError(err: anyerror) []const u8 {
     return switch (err) {
         error.NotFound => "Path does not exist or cannot be accessed",
         error.FolderUnreadable => "Folder contents could not be listed",
+        error.PlaylistUnreadable => "Play list could not be read",
+        error.PlaylistNotUtf8 => "Play list is not UTF-8 text",
         else => decoder.describeError(err),
     };
 }
@@ -220,15 +227,44 @@ fn addFile(st: *AppState, path: []const u8) error{OutOfMemory}!void {
     try st.entries.append(st.gpa, .{ .path = owned, .title = title });
 }
 
-/// Add a file, or every supported file found under a folder (sorted by path).
-/// Files added before an error occurs stay in the play list.
+/// Append the tracks of an M3U / M3U8 file in its order. Entries that are missing
+/// or unsupported are counted in `st.skipped`.
+fn addPlaylist(st: *AppState, path: []const u8) AddError!void {
+    const cpath = try st.gpa.dupeSentinel(u8, path, 0);
+    defer st.gpa.free(cpath);
+    var size: usize = 0;
+    const data = sdl.SDL_LoadFile(cpath.ptr, &size) orelse return error.PlaylistUnreadable;
+    defer sdl.SDL_free(data);
+    const text = @as([*]const u8, @ptrCast(data))[0..size];
+    if (!std.unicode.utf8ValidateSlice(text)) return error.PlaylistNotUtf8;
+
+    var lines = m3u.Lines.init(text);
+    while (lines.next()) |line| {
+        const full = try m3u.resolve(st.gpa, m3u.dirOf(path), line);
+        defer st.gpa.free(full);
+        const cfull = try st.gpa.dupeSentinel(u8, full, 0);
+        defer st.gpa.free(cfull);
+        var info: sdl.SDL_PathInfo = undefined;
+        if (decoder.isSupported(full) and sdl.SDL_GetPathInfo(cfull.ptr, &info) and info.type == sdl.SDL_PATHTYPE_FILE) {
+            try addFile(st, full);
+        } else {
+            st.skipped += 1;
+        }
+    }
+}
+
+/// Add a file, the tracks of a play list, or every supported file found under a
+/// folder (sorted by path). Files added before an error occurs stay in the play list.
 fn addPath(st: *AppState, path: []const u8) AddError!void {
     const cpath = try st.gpa.dupeSentinel(u8, path, 0);
     defer st.gpa.free(cpath);
 
     var info: sdl.SDL_PathInfo = undefined;
     if (!sdl.SDL_GetPathInfo(cpath.ptr, &info)) return error.NotFound;
-    if (info.type != sdl.SDL_PATHTYPE_DIRECTORY) return addFile(st, path);
+    if (info.type != sdl.SDL_PATHTYPE_DIRECTORY) {
+        if (m3u.isPlaylist(path)) return addPlaylist(st, path);
+        return addFile(st, path);
+    }
 
     var count: c_int = 0;
     const list = sdl.SDL_GlobDirectory(cpath.ptr, null, 0, &count) orelse return error.FolderUnreadable;
@@ -257,6 +293,7 @@ fn cueFirstIfNew(st: *AppState, before: usize) void {
 /// Add `path` and report the outcome in the status bar.
 fn addPathReportingStatus(st: *AppState, path: []const u8) void {
     const before = st.entries.items.len;
+    st.skipped = 0;
     addPath(st, path) catch |err| {
         cueFirstIfNew(st, before);
         st.setStatus("Could not add \"{s}\": {s}", .{ util.baseName(path), describeError(err) });
@@ -264,7 +301,9 @@ fn addPathReportingStatus(st: *AppState, path: []const u8) void {
     };
     cueFirstIfNew(st, before);
     const added = st.entries.items.len - before;
-    if (added == 0) {
+    if (st.skipped > 0) {
+        st.setStatus("Added {d} track(s), skipped {d} missing or unsupported", .{ added, st.skipped });
+    } else if (added == 0) {
         st.setStatus("No supported audio files found in \"{s}\"", .{util.baseName(path)});
     } else {
         st.setStatus("Added {d} track(s)", .{added});
@@ -284,6 +323,90 @@ fn clearPlaylist(st: *AppState) void {
     freeEntries(st);
     st.cue = 0;
     st.setStatus("Play list cleared", .{});
+}
+
+/// Replace the play list with the tracks of the file at `path`. The old list is
+/// kept if the file cannot be read or holds no playable track.
+fn loadPlaylist(st: *AppState, path: []const u8) void {
+    const name = util.baseName(path);
+    var old = st.entries;
+    st.entries = .empty;
+    st.skipped = 0;
+    var failure: ?AddError = null;
+    addPlaylist(st, path) catch |err| {
+        failure = err;
+    };
+    if (failure != null or st.entries.items.len == 0) {
+        freeEntries(st);
+        st.entries.deinit(st.gpa);
+        st.entries = old;
+        if (failure) |err| {
+            st.setStatus("Could not load \"{s}\": {s}", .{ name, describeError(err) });
+        } else {
+            st.setStatus("No playable tracks in \"{s}\"", .{name});
+        }
+        return;
+    }
+    // The new list is good: drop the old one.
+    stopAudio(st);
+    std.mem.swap(std.ArrayList(Entry), &st.entries, &old);
+    freeEntries(st);
+    st.entries.deinit(st.gpa);
+    st.entries = old;
+    st.cue = 0;
+    loadIndex(st, 0, false);
+    if (st.skipped > 0) {
+        st.setStatus("Loaded {d} track(s), skipped {d} missing or unsupported", .{ st.entries.items.len, st.skipped });
+    } else {
+        st.setStatus("Loaded {d} track(s)", .{st.entries.items.len});
+    }
+}
+
+/// Write the play list to `target`, through a temporary file so that a failed
+/// save leaves an existing file intact.
+fn writePlaylist(st: *AppState, target: [:0]const u8) !void {
+    const cwd = sdl.SDL_GetCurrentDirectory() orelse return error.SaveFailed;
+    defer sdl.SDL_free(cwd);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(st.gpa);
+    try out.appendSlice(st.gpa, "#EXTM3U\r\n");
+    for (st.entries.items) |e| {
+        // Tracks given on the command line may be relative to the working directory.
+        const full = try m3u.resolve(st.gpa, std.mem.span(cwd), e.path);
+        defer st.gpa.free(full);
+        try m3u.appendEntry(st.gpa, &out, m3u.dirOf(target), full);
+    }
+
+    const tmp = try std.mem.concatWithSentinel(st.gpa, u8, &.{ target, ".tmp" }, 0);
+    defer st.gpa.free(tmp);
+    if (!sdl.SDL_SaveFile(tmp.ptr, out.items.ptr, out.items.len) or !sdl.SDL_RenamePath(tmp.ptr, target.ptr)) {
+        _ = sdl.SDL_RemovePath(tmp.ptr);
+        return error.SaveFailed;
+    }
+}
+
+/// Save to the path picked in the dialog, adding ".m3u8" if it has no play list
+/// extension. The dialog has not asked about overwriting that longer name, so an
+/// existing file with it is left alone.
+fn savePlaylist(st: *AppState, picked: []const u8) void {
+    const add_ext = !m3u.isPlaylist(picked);
+    const target = std.mem.concatWithSentinel(st.gpa, u8, &.{ picked, if (add_ext) ".m3u8" else "" }, 0) catch {
+        st.setStatus("Could not save the play list: out of memory", .{});
+        return;
+    };
+    defer st.gpa.free(target);
+    const name = util.baseName(target);
+    var info: sdl.SDL_PathInfo = undefined;
+    if (add_ext and sdl.SDL_GetPathInfo(target.ptr, &info)) {
+        st.setStatus("Not saved: \"{s}\" already exists, select it to replace it", .{name});
+        return;
+    }
+    writePlaylist(st, target) catch {
+        st.setStatus("Could not save \"{s}\"", .{name});
+        return;
+    };
+    st.setStatus("Saved {d} track(s) to \"{s}\"", .{ st.entries.items.len, name });
 }
 
 // --- transport --------------------------------------------------------------
@@ -457,10 +580,16 @@ fn onRandom(st: *AppState) void {
     st.setStatus("Play list shuffled", .{});
 }
 
-// zigui's file dialog only picks a single file, so "Add files" talks to SDL's
-// multi-select dialog directly. SDL may call back on another thread: the
-// callback only stores the picked paths (NUL-separated) and wakes the event
-// loop; `frameHook` adds them on the main thread.
+const playlist_filters = [_]app.FileFilter{
+    .{ .name = "Play lists (m3u8, m3u)", .pattern = "m3u8;m3u" },
+};
+
+// zigui's file dialog only picks a single file and cannot save, so "Add files",
+// "Load" and "Save" talk to SDL's dialogs directly. SDL may call back on another
+// thread: the callback only stores the picked paths (NUL-separated) and wakes the
+// event loop; `frameHook` handles them on the main thread.
+const FilesDialog = enum { add, load, save };
+var g_files_kind: FilesDialog = .add; // main thread only
 var g_files_open = false; // main thread only: a dialog is showing
 var g_files_done: std.atomic.Value(bool) = .init(false);
 var g_files_picked: ?[]u8 = null; // guarded by g_files_done
@@ -483,10 +612,31 @@ fn filesDialogThunk(_: ?*anyopaque, filelist: [*c]const [*c]const u8, _: c_int) 
     _ = sdl.SDL_PushEvent(&ev);
 }
 
-fn onAddFile(_: *AppState) void {
-    if (g_files_open) return;
+/// Claim the dialog slot; false while another of these dialogs is showing.
+fn beginFilesDialog(kind: FilesDialog) bool {
+    if (g_files_open) return false;
     g_files_open = true;
+    g_files_kind = kind;
     g_files_done.store(false, .release);
+    return true;
+}
+
+fn onLoadPlaylist(_: *AppState) void {
+    if (!beginFilesDialog(.load)) return;
+    sdl.SDL_ShowOpenFileDialog(filesDialogThunk, null, sdl.SDL_GetKeyboardFocus(), &playlist_filters, playlist_filters.len, null, false);
+}
+
+fn onSavePlaylist(st: *AppState) void {
+    if (st.entries.items.len == 0) {
+        st.setStatus("The play list is empty, nothing to save", .{});
+        return;
+    }
+    if (!beginFilesDialog(.save)) return;
+    sdl.SDL_ShowSaveFileDialog(filesDialogThunk, null, sdl.SDL_GetKeyboardFocus(), &playlist_filters, playlist_filters.len, null);
+}
+
+fn onAddFile(_: *AppState) void {
+    if (!beginFilesDialog(.add)) return;
     sdl.SDL_ShowOpenFileDialog(
         filesDialogThunk,
         null,
@@ -498,7 +648,7 @@ fn onAddFile(_: *AppState) void {
     );
 }
 
-/// Add the files picked in the multi-select dialog, once it has finished.
+/// Act on the files picked in one of these dialogs, once it has finished.
 fn takePickedFiles(st: *AppState) void {
     if (!g_files_open or !g_files_done.load(.acquire)) return;
     g_files_open = false;
@@ -506,6 +656,13 @@ fn takePickedFiles(st: *AppState) void {
     g_files_picked = null;
     defer std.heap.c_allocator.free(picked);
 
+    if (g_files_kind != .add) {
+        const path = std.mem.sliceTo(picked, 0);
+        if (path.len == 0) return;
+        return if (g_files_kind == .load) loadPlaylist(st, path) else savePlaylist(st, path);
+    }
+
+    st.skipped = 0;
     const before = st.entries.items.len;
     var failed: ?[]const u8 = null;
     var failure: anyerror = undefined;
@@ -520,6 +677,8 @@ fn takePickedFiles(st: *AppState) void {
     cueFirstIfNew(st, before);
     if (failed) |path| {
         st.setStatus("Could not add \"{s}\": {s}", .{ util.baseName(path), describeError(failure) });
+    } else if (st.skipped > 0) {
+        st.setStatus("Added {d} track(s), skipped {d} missing or unsupported", .{ st.entries.items.len - before, st.skipped });
     } else if (st.entries.items.len == before) {
         st.setStatus("No supported audio files selected", .{});
     } else {
@@ -1022,6 +1181,8 @@ fn playlistHeader(st: *AppState) zigui.View {
         zigui.Button("Random", zigui.actionCtx(AppState, st, onRandom)),
         zigui.Button("Add files…",zigui.actionCtx(AppState, st, onAddFile)),
         zigui.Button("Add folder…", zigui.actionCtx(AppState, st, onAddFolder)),
+        zigui.Button("Load…", zigui.actionCtx(AppState, st, onLoadPlaylist)),
+        zigui.Button("Save…", zigui.actionCtx(AppState, st, onSavePlaylist)),
         zigui.Button("Clear", zigui.actionCtx(AppState, st, onClear)),
     }).spacing(layout.header_spacing).paddingInsets(.{ .top = layout.header_v, .leading = layout.margin_h, .bottom = layout.header_v, .trailing = layout.margin_h });
 }
@@ -1171,7 +1332,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     cueFirstIfNew(&st, 0);
     // Keep the error message if any argument failed; otherwise summarize.
-    if (!arg_failed and st.entries.items.len > 0) st.setStatus("Loaded {d} track(s)", .{st.entries.items.len});
+    if (!arg_failed and st.skipped > 0) {
+        st.setStatus("Loaded {d} track(s), skipped {d} missing or unsupported", .{ st.entries.items.len, st.skipped });
+    } else if (!arg_failed and st.entries.items.len > 0) {
+        st.setStatus("Loaded {d} track(s)", .{st.entries.items.len});
+    }
 
     app.setThemeProvider(themeProvider);
     app.setFrameHook(frameHook);
