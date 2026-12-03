@@ -43,7 +43,7 @@ zigui (UI), dr_libs (decoding) and zoto (audio output) in one program.
 - Do **not** edit the files in `~/.cache`/fetched dependencies; changes to zoto go in `third_party/zoto` and must be recorded in `third_party/zoto/PATCHES.md`. Do not modify zigui or dr_libs sources.
 - Do **not** invent dependency hashes or fingerprints in `build.zig.zon`; use `zig fetch --save` output.
 - Do **not** mutate a playing zoto `Player`'s reader, or free a track/reader before its player is deinitialized.
-- Do **not** block the UI thread with long work or add threads without need; decoding is currently synchronous by design.
+- Do **not** block the UI thread with long work or add threads without need; the one approved background thread is `preload.zig`, which prepares the likely next track (`prepare.zig`: decode, normalize, graph; no shared state). Everything else, including loading any other track, is synchronous on the UI thread.
 - Do **not** add new dependencies (beyond the approved static SDL3 source), `@cImport` in project code, or platform-specific code paths outside the existing `builtin.os.tag == .windows` guards without being asked.
 - Do **not** commit, push, or delete files unless asked. Do not commit binaries (`dist/` is gitignored); releases are built by CI. Keep the Zig version in `release.yml` in step with `minimum_zig_version`.
 - Do **not** leave the console window enabled in release builds (GUI subsystem is the default; `-Dconsole=true` is for debugging only).

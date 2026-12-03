@@ -75,6 +75,14 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run unit tests");
     addUnitTest(b, test_step, target, optimize, "tests/decoder_test.zig", "decoder", decoder_mod);
+    const preload_mod = b.createModule(.{
+        .root_source_file = b.path("src/preload.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addDecoderC(b, preload_mod, drlibs_dep);
+    addUnitTest(b, test_step, target, optimize, "tests/preload_test.zig", "preload", preload_mod);
     // Pure modules with no dependencies of their own.
     for ([_][]const u8{ "util", "transport", "waveform", "loudness", "tags", "m3u" }) |name| {
         const mod = b.createModule(.{

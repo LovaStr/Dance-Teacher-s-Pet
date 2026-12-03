@@ -7,6 +7,7 @@ const zoto = @import("zoto");
 const decoder = @import("decoder.zig");
 const waveform = @import("waveform.zig");
 const loudness = @import("loudness.zig");
+const prepare = @import("prepare.zig");
 
 pub const Audio = struct {
     gpa: std.mem.Allocator,
@@ -51,11 +52,7 @@ pub const Audio = struct {
     /// computed from it whenever a setting changes). Empty if memory ran out.
     source: []f32 = &.{},
     /// The settings that `track`'s samples were computed with.
-    applied: ?NormKey = null,
-
-    /// `dancer` and `window` are part of the key because the loudness is measured
-    /// over the part that plays (see `loudRegion`).
-    const NormKey = struct { on: bool, target: f32, reduction: f32, dancer: bool, window: u32 };
+    applied: ?prepare.NormKey = null,
 
     const SavedFade = struct {
         head_start: usize = 0,
@@ -112,39 +109,21 @@ pub const Audio = struct {
         self.freeFade();
     }
 
-    fn normKey(self: *const Audio) NormKey {
-        return .{ .on = self.normalize, .target = self.target_lufs, .reduction = self.max_reduction_db, .dancer = self.dancer, .window = self.window_secs };
-    }
-
-    /// The frames of `samples` (as decoded, unfaded) whose loudness decides the
-    /// gain: the loudest `window_secs` in dancer mode, else the whole track.
-    fn loudRegion(self: *const Audio, samples: []const f32) loudness.Region {
-        if (!self.dancer) return .{ .start = 0, .end = samples.len / decoder.channels };
-        const b = decoder.loudestWindow(samples, @as(usize, self.window_secs) * decoder.sample_rate);
-        return .{ .start = b.start, .end = b.end };
-    }
-
-    fn measureRegion(self: *const Audio, samples: []const f32, r: loudness.Region) ?loudness.Result {
-        return loudness.measure(self.gpa, samples[r.start * decoder.channels .. r.end * decoder.channels]);
+    /// The settings a track must be prepared with to be loaded as it is.
+    pub fn normKey(self: *const Audio) prepare.NormKey {
+        return .{ .on = self.normalize, .target = self.target_lufs, .reduction = self.max_reduction_db };
     }
 
     /// Recompute `t`'s samples from `source` for the current normalization
     /// settings. No player may use the buffer.
     fn rescale(self: *Audio, t: *decoder.Track) void {
         const key = self.normKey();
-        if (self.applied) |a| if (std.meta.eql(a, key)) return;
+        const a = self.applied orelse return;
+        if (std.meta.eql(a, key)) return;
         if (self.source.len != t.samples.len) return; // no copy: leave the track as decoded
-        const first = self.applied == null;
-        const region = self.loudRegion(self.source);
-        if (self.applied) |a| {
-            // The part that plays changed: measure that part instead.
-            if (a.dancer != key.dancer or a.window != key.window) self.track_loudness = self.measureRegion(self.source, region);
-        }
         self.applied = key;
         if (self.normalize and self.track_loudness != null) {
-            loudness.normalize(self.gpa, self.source, t.samples, self.track_loudness.?, self.target_lufs, self.max_reduction_db, region);
-        } else if (first) {
-            return; // the samples are still the decoded ones
+            loudness.normalize(self.gpa, self.source, t.samples, self.track_loudness.?, self.target_lufs, self.max_reduction_db);
         } else {
             @memcpy(t.samples, self.source);
         }
@@ -201,20 +180,21 @@ pub const Audio = struct {
         self.dirty = false;
     }
 
-    /// Decode `path` and put it at the beginning. `autoplay` starts playing it;
-    /// otherwise it is left paused (ready for `resumePlayback`).
-    pub fn load(self: *Audio, path: []const u8, autoplay: bool) !void {
+    /// Load `path` and put it at the beginning. `autoplay` starts playing it;
+    /// otherwise it is left paused (ready for `resumePlayback`). `ready` is the
+    /// track as already prepared with `normKey` (owned by this call from here
+    /// on); without it the track is prepared now.
+    pub fn load(self: *Audio, path: []const u8, ready: ?prepare.Prepared, autoplay: bool) !void {
         self.unload();
-        const t = try decoder.load(self.gpa, path);
+        const prepared = ready orelse try prepare.prepare(self.gpa, path, self.normKey());
+        const t = prepared.track;
         errdefer t.destroy(self.gpa);
-        // The loudness graph shows the track as it is, before any fade (`rescale`
-        // redraws it when a gain is applied).
-        waveform.analyze(&self.peaks, t.samples);
+        self.peaks = prepared.peaks.*;
+        self.gpa.destroy(prepared.peaks);
         self.peaks_gen +%= 1;
-        self.track_loudness = self.measureRegion(t.samples, self.loudRegion(t.samples));
-        self.source = self.gpa.dupe(f32, t.samples) catch &.{};
-        self.applied = null;
-        self.rescale(t);
+        self.track_loudness = prepared.loudness;
+        self.source = prepared.source;
+        self.applied = prepared.key;
         self.updateBounds(t);
         self.applyFade(t);
         errdefer self.freeFade();
