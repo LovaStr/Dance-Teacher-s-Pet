@@ -19,6 +19,7 @@ const loudness = @import("loudness.zig");
 const icons = @import("icons.zig");
 const m3u = @import("m3u.zig");
 const Audio = @import("audio.zig").Audio;
+const Preloader = @import("preload.zig").Preloader;
 
 const sdl = app.c;
 
@@ -130,6 +131,8 @@ const AppState = struct {
     /// Track that play starts from when nothing is loaded (see `stopAndCueNext`).
     cue: usize = 0,
     audio: ?Audio = null,
+    /// Prepares the track likely to be played next (see `preloadNext`).
+    preloader: Preloader,
     volume: zigui.State(f32),
     /// Settings dialog (gear button) and the loudness graph options it edits.
     show_settings: zigui.State(bool),
@@ -439,7 +442,8 @@ fn loadIndex(st: *AppState, index: usize, autoplay: bool) void {
     a.normalize = st.norm_on;
     a.target_lufs = st.norm_target.get();
     a.max_reduction_db = st.norm_reduction.get();
-    a.load(e.path, autoplay) catch |err| {
+    const ready = st.preloader.take(e.path, a.normKey());
+    a.load(e.path, ready, autoplay) catch |err| {
         a.unload();
         st.current = null;
         st.paused = false;
@@ -701,6 +705,35 @@ fn onRowTap(p: ?*anyopaque) void {
 
 // --- per-frame housekeeping (main thread) ----------------------------------
 
+/// Have the track that is likely to be needed next prepared in the background:
+/// the one after the loaded track (wrapping around), or with nothing loaded the
+/// cued one.
+fn preloadNext(st: *AppState) void {
+    const a = if (st.audio) |*au| au else return;
+    const len = st.entries.items.len;
+    var path: ?[]const u8 = null;
+    if (st.current) |c| {
+        if (len > 1) path = st.entries.items[(c + 1) % len].path;
+    } else if (len > 0) {
+        path = st.entries.items[if (st.cue < len) st.cue else 0].path;
+    }
+    // The settings as `loadIndex` will apply them.
+    var key = a.normKey();
+    key.on = st.norm_on;
+    key.target = st.norm_target.get();
+    key.reduction = st.norm_reduction.get();
+    // While a slider is still moving, wait: preparing for it would be wasted.
+    if (key.target != a.target_lufs or key.reduction != a.max_reduction_db) return;
+    st.preloader.want(path, key);
+}
+
+/// Called on the preload thread: wake the event loop so a frame runs.
+fn wakeLoop() void {
+    var ev = std.mem.zeroes(sdl.SDL_Event);
+    ev.type = sdl.SDL_EVENT_USER;
+    _ = sdl.SDL_PushEvent(&ev);
+}
+
 /// Space or any letter acts like the play/pause button. Keys with Ctrl/Alt/Gui held are left alone.
 fn keyHandler(key: u32, mods: u16) bool {
     const st = g_app orelse return false;
@@ -823,6 +856,8 @@ fn frameHook() void {
     }
 
     const a = if (st.audio) |*au| au else return;
+    // After everything below, so it sees the track that is loaded now.
+    defer preloadNext(st);
     a.setVolume(st.volume.get());
     a.silence_db = st.silence_db.get();
 
@@ -1351,6 +1386,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var st = AppState{
         .gpa = gpa,
+        .preloader = .{ .gpa = gpa, .wake = wakeLoop },
         .volume = zigui.State(f32).init(gpa, 1.0),
         .show_settings = zigui.State(bool).init(gpa, false),
         .wave_lines = zigui.State(f32).init(gpa, waveform.default_bars),
@@ -1358,12 +1394,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .wave_scale = zigui.State(i64).init(gpa, @intFromEnum(waveform.Scale.linear)),
         .wave_display = zigui.State(i64).init(gpa, @intFromEnum(waveform.Display.peak)),
         .silence_db = zigui.State(f32).init(gpa, -34),
-        .fade_secs = zigui.State(f32).init(gpa, 2),
-        .fade_seen = 2,
+        .fade_secs = zigui.State(f32).init(gpa, 3),
+        .fade_seen = 3,
         .norm_target = zigui.State(f32).init(gpa, loudness.default_target_lufs),
         .norm_reduction = zigui.State(f32).init(gpa, loudness.default_reduction_db),
     };
     defer {
+        st.preloader.deinit();
         freeEntries(&st);
         st.entries.deinit(gpa);
         st.volume.deinit();
