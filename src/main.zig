@@ -7,6 +7,7 @@
 //! Usage:  DanceTeachersPet [file-or-folder ...]
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zigui = @import("zigui");
 const app = @import("zigui_app");
 const decoder = @import("decoder.zig");
@@ -140,6 +141,8 @@ const AppState = struct {
     wave_display: zigui.State(i64),
     /// Mean level (dBFS over one second) under which audio counts as silence.
     silence_db: zigui.State(f32),
+    /// Display scale the window size is adapted to (0 before the first time).
+    display_scale: f32 = 0,
     /// Window width seen by the previous frame (0 before the first one).
     last_window_w: f32 = 0,
     /// Cached picture of the loudness graph (see `waveView`).
@@ -734,8 +737,73 @@ fn keyHandler(key: u32, mods: u16) bool {
     return true;
 }
 
+/// SDL window sizes are physical pixels on Windows, while the views are laid
+/// out in points (pixels / display scale), and zigui passes `layout`'s sizes to
+/// SDL unscaled. So resize the window and its minimum size at start and whenever
+/// the display scale changes (e.g. the window moves to another screen), keeping
+/// both within the screen.
+fn fitWindowToScale(st: *AppState) void {
+    if (builtin.os.tag != .windows) return;
+    var count: c_int = 0;
+    const windows = sdl.SDL_GetWindows(&count) orelse return;
+    defer sdl.SDL_free(@ptrCast(windows));
+    if (count < 1) return;
+    const window = windows[0] orelse return;
+
+    const scale = sdl.SDL_GetWindowDisplayScale(window);
+    if (scale <= 0 or scale == st.display_scale) return;
+    const first = st.display_scale == 0;
+    const ratio = if (first) scale else scale / st.display_scale;
+    st.display_scale = scale;
+
+    // Read the size first: raising the minimum size can itself grow the window.
+    var w: c_int = 0;
+    var h: c_int = 0;
+    if (!sdl.SDL_GetWindowSize(window, &w, &h)) return;
+
+    // Largest client area that fits the screen, if it can be queried.
+    var area: sdl.SDL_Rect = undefined;
+    const have_area = sdl.SDL_GetDisplayUsableBounds(sdl.SDL_GetDisplayForWindow(window), &area);
+    var top: c_int = 0;
+    var left: c_int = 0;
+    var bottom: c_int = 0;
+    var right: c_int = 0;
+    _ = sdl.SDL_GetWindowBordersSize(window, &top, &left, &bottom, &right);
+    const max_w: c_int = if (have_area) area.w - left - right else std.math.maxInt(c_int);
+    const max_h: c_int = if (have_area) area.h - top - bottom else std.math.maxInt(c_int);
+
+    _ = sdl.SDL_SetWindowMinimumSize(
+        window,
+        @min(scaled(layout.window_min_w, scale), max_w),
+        @min(scaled(layout.window_min_h, scale), max_h),
+    );
+    // A maximized window already has the size the user asked for.
+    if (sdl.SDL_GetWindowFlags(window) & (sdl.SDL_WINDOW_MAXIMIZED | sdl.SDL_WINDOW_FULLSCREEN) != 0) return;
+    const new_w = @min(scaled(w, ratio), max_w);
+    const new_h = @min(scaled(h, ratio), max_h);
+    _ = sdl.SDL_SetWindowSize(window, new_w, new_h);
+
+    // At start, pull a window that grew past the screen edge back inside. Later
+    // changes come from the user moving the window, so leave its position alone.
+    if (!first or !have_area) return;
+    var x: c_int = 0;
+    var y: c_int = 0;
+    if (!sdl.SDL_GetWindowPosition(window, &x, &y)) return;
+    _ = sdl.SDL_SetWindowPosition(
+        window,
+        @max(area.x + left, @min(x, area.x + area.w - right - new_w)),
+        @max(area.y + top, @min(y, area.y + area.h - bottom - new_h)),
+    );
+}
+
+fn scaled(size: c_int, factor: f32) c_int {
+    return @intFromFloat(@round(@as(f32, @floatFromInt(size)) * factor));
+}
+
 fn frameHook() void {
     const st = g_app orelse return;
+
+    fitWindowToScale(st);
 
     // Finished file / folder pickers.
     takePickedFiles(st);
