@@ -1394,8 +1394,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .wave_scale = zigui.State(i64).init(gpa, @intFromEnum(waveform.Scale.linear)),
         .wave_display = zigui.State(i64).init(gpa, @intFromEnum(waveform.Display.peak)),
         .silence_db = zigui.State(f32).init(gpa, -34),
-        .fade_secs = zigui.State(f32).init(gpa, 2),
-        .fade_seen = 2,
+        .fade_secs = zigui.State(f32).init(gpa, 3),
+        .fade_seen = 3,
         .norm_target = zigui.State(f32).init(gpa, loudness.default_target_lufs),
         .norm_reduction = zigui.State(f32).init(gpa, loudness.default_reduction_db),
     };

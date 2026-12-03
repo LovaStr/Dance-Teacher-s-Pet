@@ -33,7 +33,7 @@ pub const Audio = struct {
     /// not touched). While on, it takes the place of silence skipping.
     dancer: bool = true,
     window_secs: u32 = 90,
-    fade_secs: f32 = 2,
+    fade_secs: f32 = 3,
     /// The samples under the fade slopes, as they were before the fade was applied
     /// to the track's buffer (see `applyFade`).
     fade_saved: SavedFade = .{},

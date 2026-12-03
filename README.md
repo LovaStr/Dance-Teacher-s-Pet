@@ -103,7 +103,7 @@ The gear button opens the settings panel:
 
 The arrow keys only start the new track if music was already playing; otherwise the row is loaded paused and you press play. Combinations with Ctrl, Alt or the Windows key are not treated as shortcuts.
 
-Defaults at start: volume 100 %, continuous playback off, skip silence on (−34 dB), dancer 1.30 on, fade 2 s, loudness normalization on (−10 LUFS, limiter 6 dB), remove played tracks on.
+Defaults at start: volume 100 %, continuous playback off, skip silence on (−34 dB), dancer 1.30 on, fade 3 s, loudness normalization on (−10 LUFS, limiter 6 dB), remove played tracks on.
 
 ## Architecture
 
