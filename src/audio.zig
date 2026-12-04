@@ -53,6 +53,10 @@ pub const Audio = struct {
     source: []f32 = &.{},
     /// The settings that `track`'s samples were computed with.
     applied: ?prepare.NormKey = null,
+    /// Where measurements and gains are remembered (owned by the caller).
+    cache: ?*prepare.cache.Cache = null,
+    /// What there is to remember about `track`.
+    entry: ?prepare.cache.Entry = null,
 
     const SavedFade = struct {
         head_start: usize = 0,
@@ -89,6 +93,7 @@ pub const Audio = struct {
         self.gpa.free(self.source);
         self.source = &.{};
         self.applied = null;
+        self.entry = null;
         if (self.track) |t| {
             t.destroy(self.gpa);
             self.track = null;
@@ -122,14 +127,20 @@ pub const Audio = struct {
         if (std.meta.eql(a, key)) return;
         if (self.source.len != t.samples.len) return; // no copy: leave the track as decoded
         self.applied = key;
-        if (self.normalize and self.track_loudness != null) {
-            loudness.normalize(self.gpa, self.source, t.samples, self.track_loudness.?, self.target_lufs, self.max_reduction_db);
+        if (self.normalize and self.entry != null) {
+            prepare.normalize(self.gpa, self.source, t.samples, &self.entry.?, key);
+            self.remember();
         } else {
             @memcpy(t.samples, self.source);
         }
         // The loudness graph shows the track as it now sounds (before any fade).
         waveform.analyze(&self.peaks, t.samples);
         self.peaks_gen +%= 1;
+    }
+
+    fn remember(self: *Audio) void {
+        const c = self.cache orelse return;
+        if (self.entry) |e| c.put(self.gpa, e);
     }
 
     /// Recompute `bounds` for the current settings (the fade must be restored).
@@ -186,7 +197,7 @@ pub const Audio = struct {
     /// on); without it the track is prepared now.
     pub fn load(self: *Audio, path: []const u8, ready: ?prepare.Prepared, autoplay: bool) !void {
         self.unload();
-        const prepared = ready orelse try prepare.prepare(self.gpa, path, self.normKey());
+        const prepared = ready orelse try prepare.prepare(self.gpa, path, self.normKey(), if (self.cache) |c| c.items.items else &.{});
         const t = prepared.track;
         errdefer t.destroy(self.gpa);
         self.peaks = prepared.peaks.*;
@@ -195,6 +206,8 @@ pub const Audio = struct {
         self.track_loudness = prepared.loudness;
         self.source = prepared.source;
         self.applied = prepared.key;
+        self.entry = prepared.entry;
+        self.remember();
         self.updateBounds(t);
         self.applyFade(t);
         errdefer self.freeFade();

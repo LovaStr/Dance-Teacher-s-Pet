@@ -61,7 +61,12 @@ test "limiter reaches a target the peak cap alone cannot, without exceeding full
     const out = try gpa.alloc(f32, src.len);
     defer gpa.free(out);
 
-    loudness.normalize(gpa, src, out, m, -10, 6);
+    const gain = loudness.normalize(gpa, src, out, m, -10, 6).?;
+    // Applying the returned gain alone gives exactly the same samples.
+    const again = try gpa.alloc(f32, src.len);
+    defer gpa.free(again);
+    try std.testing.expect(loudness.applyGain(gpa, src, again, gain, 6));
+    try std.testing.expectEqualSlices(f32, out, again);
     var peak: f32 = 0;
     for (out) |s| peak = @max(peak, @abs(s));
     try expect(peak <= 1.0);
@@ -69,7 +74,7 @@ test "limiter reaches a target the peak cap alone cannot, without exceeding full
     try expectApproxEqAbs(@as(f64, -10.0), got.lufs, 0.5);
 
     // Without a limiter the peak cap holds the track much lower.
-    loudness.normalize(gpa, src, out, m, -10, 0);
+    _ = loudness.normalize(gpa, src, out, m, -10, 0);
     const capped = loudness.measure(gpa, out).?;
     try expect(capped.lufs < got.lufs - 1.5);
 }

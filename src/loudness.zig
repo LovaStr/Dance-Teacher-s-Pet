@@ -226,39 +226,69 @@ fn scaleInto(out: []f32, src: []const f32, g: f32) void {
 /// result is re-measured and the gain adjusted a few times, because limiting
 /// costs some loudness. With `max_red_db` 0 (or when memory is short) it is a
 /// plain gain that keeps the peak at full scale.
-pub fn normalize(gpa: std.mem.Allocator, src: []const f32, out: []f32, m: Result, target_lufs: f32, max_red_db: f32) void {
+///
+/// Returns the gain in dB that was settled on, for `applyGain` to repeat the
+/// result later; null if memory ran out and the result is not the proper one.
+pub fn normalize(gpa: std.mem.Allocator, src: []const f32, out: []f32, m: Result, target_lufs: f32, max_red_db: f32) ?f64 {
     std.debug.assert(src.len == out.len);
-    if (max_red_db < 0.05) {
-        scaleInto(out, src, gainFor(m.lufs, m.peak, target_lufs, 0));
-        return;
+    if (max_red_db < min_limiter_db) {
+        const plain = gainDb(m.lufs, m.peak, target_lufs, 0);
+        scaleInto(out, src, linear(plain));
+        return plain;
     }
-    const frames = src.len / 2;
-    const env = gpa.alloc(f32, frames) catch {
+    const env = gpa.alloc(f32, src.len / 2) catch {
         scaleInto(out, src, gainFor(m.lufs, m.peak, target_lufs, 0));
-        return;
+        return null;
     };
     defer gpa.free(env);
-    const min_gain: f32 = @floatCast(std.math.pow(f64, 10.0, -@as(f64, max_red_db) / 20.0));
 
     var g_db = gainDb(m.lufs, m.peak, target_lufs, max_red_db);
     var iter: u32 = 0;
     while (true) : (iter += 1) {
-        const g: f32 = @floatCast(std.math.pow(f64, 10.0, g_db / 20.0));
-        limiterEnvelope(gpa, src, g, min_gain, env) catch {
+        limit(gpa, src, out, env, g_db, max_red_db) catch {
             scaleInto(out, src, gainFor(m.lufs, m.peak, target_lufs, 0));
-            return;
+            return null;
         };
-        for (0..frames) |i| {
-            const k = g * env[i];
-            out[i * 2] = std.math.clamp(src[i * 2] * k, -1.0, 1.0);
-            out[i * 2 + 1] = std.math.clamp(src[i * 2 + 1] * k, -1.0, 1.0);
-        }
-        if (iter >= 3) return;
-        const got = measure(gpa, out) orelse return;
+        if (iter >= 3) return g_db;
+        const got = measure(gpa, out) orelse return g_db;
         const err = @as(f64, target_lufs) - got.lufs;
         const next = @min(g_db + err, gainDb(m.lufs, m.peak, 1000, max_red_db));
-        if (@abs(next - g_db) < 0.05) return;
+        if (@abs(next - g_db) < 0.05) return g_db;
         g_db = next;
+    }
+}
+
+/// Fill `out` as `normalize` did when it returned `gain_db` for the same `src`
+/// and `max_red_db`, without measuring anything. False (and `out` untouched) if
+/// memory ran out.
+pub fn applyGain(gpa: std.mem.Allocator, src: []const f32, out: []f32, gain_db: f64, max_red_db: f32) bool {
+    std.debug.assert(src.len == out.len);
+    if (max_red_db < min_limiter_db) {
+        scaleInto(out, src, linear(gain_db));
+        return true;
+    }
+    const env = gpa.alloc(f32, src.len / 2) catch return false;
+    defer gpa.free(env);
+    limit(gpa, src, out, env, gain_db, max_red_db) catch return false;
+    return true;
+}
+
+/// Below this reduction the limiter is off.
+const min_limiter_db: f32 = 0.05;
+
+fn linear(db: f64) f32 {
+    return @floatCast(std.math.pow(f64, 10.0, db / 20.0));
+}
+
+/// One pass: `src` raised by `g_db` through the limiter into `out`. `out` is
+/// only written if this succeeds.
+fn limit(gpa: std.mem.Allocator, src: []const f32, out: []f32, env: []f32, g_db: f64, max_red_db: f32) !void {
+    const g = linear(g_db);
+    try limiterEnvelope(gpa, src, g, linear(-@as(f64, max_red_db)), env);
+    for (env, 0..) |e, i| {
+        const k = g * e;
+        out[i * 2] = std.math.clamp(src[i * 2] * k, -1.0, 1.0);
+        out[i * 2 + 1] = std.math.clamp(src[i * 2 + 1] * k, -1.0, 1.0);
     }
 }
 

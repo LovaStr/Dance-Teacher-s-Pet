@@ -18,6 +18,7 @@ const waveform = @import("waveform.zig");
 const loudness = @import("loudness.zig");
 const icons = @import("icons.zig");
 const m3u = @import("m3u.zig");
+const loudness_cache = @import("loudness_cache.zig");
 const Audio = @import("audio.zig").Audio;
 const Preloader = @import("preload.zig").Preloader;
 
@@ -133,7 +134,11 @@ const AppState = struct {
     audio: ?Audio = null,
     /// Prepares the track likely to be played next (see `preloadNext`).
     preloader: Preloader,
-    volume: zigui.State(f32),
+    /// Loudness and gain of tracks loaded before, and the file that keeps them
+    /// between runs (null: they are not kept).
+    loudness_cache: loudness_cache.Cache = .{},
+    cache_path: ?[:0]u8 = null,
+    volume:zigui.State(f32),
     /// Settings dialog (gear button) and the loudness graph options it edits.
     show_settings: zigui.State(bool),
     wave_lines: zigui.State(f32),
@@ -413,6 +418,39 @@ fn savePlaylist(st: *AppState, picked: []const u8) void {
         return;
     };
     st.setStatus("Saved {d} track(s) to \"{s}\"", .{ st.entries.items.len, name });
+}
+
+// --- loudness cache ---------------------------------------------------------
+
+/// Read %LOCALAPPDATA%\DanceTeachersPet\loudness.cache, creating the folder.
+/// Any failure just means that loudness is calculated again.
+fn openLoudnessCache(st: *AppState) void {
+    const env = sdl.SDL_GetEnvironment() orelse return;
+    const base = sdl.SDL_GetEnvironmentVariable(env, "LOCALAPPDATA") orelse return;
+    const dir = std.fmt.allocPrintSentinel(st.gpa, "{s}\\DanceTeachersPet", .{std.mem.span(base)}, 0) catch return;
+    defer st.gpa.free(dir);
+    if (!sdl.SDL_CreateDirectory(dir.ptr)) return;
+    const path = std.fmt.allocPrintSentinel(st.gpa, "{s}\\loudness.cache", .{dir}, 0) catch return;
+    st.cache_path = path;
+
+    var size: usize = 0;
+    const data = sdl.SDL_LoadFile(path.ptr, &size) orelse return;
+    defer sdl.SDL_free(data);
+    st.loudness_cache.parse(st.gpa, @as([*]const u8, @ptrCast(data))[0..size]);
+}
+
+/// Write the cache if it changed, through a temporary file. A failed write is
+/// not reported: it only costs a recalculation in a later run.
+fn saveLoudnessCache(st: *AppState) void {
+    const path = st.cache_path orelse return;
+    if (!st.loudness_cache.changed) return;
+    const bytes = st.loudness_cache.serialize(st.gpa) catch return;
+    defer st.gpa.free(bytes);
+    const tmp = std.mem.concatWithSentinel(st.gpa, u8, &.{ path, ".tmp" }, 0) catch return;
+    defer st.gpa.free(tmp);
+    if (!sdl.SDL_SaveFile(tmp.ptr, bytes.ptr, bytes.len) or !sdl.SDL_RenamePath(tmp.ptr, path.ptr)) {
+        _ = sdl.SDL_RemovePath(tmp.ptr);
+    }
 }
 
 // --- transport --------------------------------------------------------------
@@ -856,8 +894,9 @@ fn frameHook() void {
     }
 
     const a = if (st.audio) |*au| au else return;
-    // After everything below, so it sees the track that is loaded now.
+    // After everything below, so they see the track that is loaded now.
     defer preloadNext(st);
+    defer saveLoudnessCache(st);
     a.setVolume(st.volume.get());
     a.silence_db = st.silence_db.get();
 
@@ -1423,6 +1462,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
     };
     defer if (st.audio) |*au| au.deinit();
     if (st.audio != null) st.setStatus("Ready", .{});
+
+    // Before the command line, which already loads the first track.
+    openLoudnessCache(&st);
+    defer {
+        saveLoudnessCache(&st);
+        st.loudness_cache.deinit(gpa);
+        if (st.cache_path) |p| gpa.free(p);
+    }
+    st.preloader.cache = &st.loudness_cache;
+    if (st.audio) |*au| au.cache = &st.loudness_cache;
 
     // Files and folders given on the command line fill the play list.
     var args = try std.process.Args.iterateAllocator(init.args, gpa);

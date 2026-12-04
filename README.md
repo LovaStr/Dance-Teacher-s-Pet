@@ -90,7 +90,7 @@ The gear button opens the settings panel:
 * **Scale** (dB or linear) and **Show** (peak, RMS or both) control how the loudness graph is drawn.
 * **Silence below** (−80 to −20 dB, 1 s average) sets the threshold used by the Trim button.
 * **Fade in / out** (0 to 5 s) sets the fade length in dancer mode.
-* **Loudness normalization** on/off, with a **target loudness** (−24 to −7 LUFS) that every track is adjusted to, so all songs sound equally loud. Loudness is measured over the whole file, also in dancer mode, so switching 1.30 / 3.00 recalculates nothing. A **limiter** (0 to 12 dB of gain reduction) keeps loud tracks from clipping when they are raised to the target.
+* **Loudness normalization** on/off, with a **target loudness** (−24 to −7 LUFS) that every track is adjusted to, so all songs sound equally loud. Loudness is measured over the whole file, also in dancer mode, so switching 1.30 / 3.00 recalculates nothing. A **limiter** (0 to 12 dB of gain reduction) keeps loud tracks from clipping when they are raised to the target. Each track's loudness and gain are remembered in `%LOCALAPPDATA%\DanceTeachersPet\loudness.cache`, so they are only calculated the first time, or again after the target or limiter is changed. Tracks are recognised by their decoded audio, so moving, renaming or retagging a file keeps its entry. Your audio files are never modified, and deleting the cache file is safe.
 
 ### Keyboard shortcuts
 
@@ -116,6 +116,7 @@ Dance-Teacher-s-Pet/
 │   ├── audio.zig        # PCM -> zoto player: play, pause, seek, volume
 │   ├── prepare.zig      # the slow part of loading: decode, normalize, graph
 │   ├── preload.zig      # prepares the next track on a background thread
+│   ├── loudness_cache.zig # pure: remembered loudness and gain per track
 │   ├── decoder.zig      # file -> PCM, through the C shim
 │   ├── lm_decode.c      # dr_libs wrapper: lm_open / lm_read_f32 / lm_close
 │   ├── waveform.zig     # pure loudness-graph analysis
