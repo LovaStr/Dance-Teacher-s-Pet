@@ -1497,6 +1497,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     app.setKeyHandler(keyHandler);
     app.setBusyCheck(busyCheck);
 
+    // By default SDL swallows the click that gives the window focus, so e.g.
+    // pausing from another application would take two clicks.
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+
     try app.run(gpa, AppState, &st, .{
         .title = "Dance Teacher’s Pet",
         .width = layout.window_w,
