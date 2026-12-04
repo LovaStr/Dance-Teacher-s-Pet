@@ -12,13 +12,16 @@ pub const Preloader = struct {
     gpa: std.mem.Allocator,
     /// The track being prepared, or ready (or failed) and waiting to be taken.
     job: ?*Job = null,
+    /// The loudness cache. A worker gets its own copy of the entries.
+    cache: ?*const prepare.cache.Cache = null,
     /// Called on the worker thread when it has finished.
     wake: ?*const fn () void = null,
 
     const Job = struct {
         path: []u8,
         key: prepare.NormKey,
-        wake: ?*const fn () void,
+        known: []prepare.cache.Entry,
+        wake:?*const fn () void,
         thread: std.Thread = undefined,
         done: std.atomic.Value(bool) = .init(false),
         result: decoder.Error!prepare.Prepared = error.OutOfMemory,
@@ -62,13 +65,16 @@ pub const Preloader = struct {
         errdefer self.gpa.destroy(j);
         const owned = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(owned);
-        j.* = .{ .path = owned, .key = key, .wake = self.wake };
+        // Without a copy (out of memory) the worker just calculates everything.
+        const known: []prepare.cache.Entry = if (self.cache) |c| self.gpa.dupe(prepare.cache.Entry, c.items.items) catch &.{} else &.{};
+        errdefer self.gpa.free(known);
+        j.* = .{ .path = owned, .key = key, .known = known, .wake = self.wake };
         j.thread = try std.Thread.spawn(.{}, run, .{ self.gpa, j });
         self.job = j;
     }
 
     fn run(gpa: std.mem.Allocator, j: *Job) void {
-        j.result = prepare.prepare(gpa, j.path, j.key);
+        j.result = prepare.prepare(gpa, j.path, j.key, j.known);
         j.done.store(true, .release);
         if (j.wake) |w| w();
     }
@@ -83,6 +89,7 @@ pub const Preloader = struct {
 
     fn free(self: *Preloader, j: *Job) void {
         self.gpa.free(j.path);
+        self.gpa.free(j.known);
         self.gpa.destroy(j);
     }
 };

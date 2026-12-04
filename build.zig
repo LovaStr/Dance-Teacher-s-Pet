@@ -84,7 +84,7 @@ pub fn build(b: *std.Build) void {
     addDecoderC(b, preload_mod, drlibs_dep);
     addUnitTest(b, test_step, target, optimize, "tests/preload_test.zig", "preload", preload_mod);
     // Pure modules with no dependencies of their own.
-    for ([_][]const u8{ "util", "transport", "waveform", "loudness", "tags", "m3u" }) |name| {
+    for ([_][]const u8{ "util", "transport", "waveform", "loudness", "tags", "m3u", "loudness_cache" }) |name| {
         const mod = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
             .target = target,

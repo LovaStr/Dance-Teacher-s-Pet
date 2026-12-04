@@ -43,13 +43,48 @@ test "a wanted track is handed over once, prepared like on the spot" {
 
     const got = p.take(path, key).?;
     defer got.deinit(gpa);
-    const direct = try preload.prepare.prepare(gpa, path, key);
+    const direct = try preload.prepare.prepare(gpa, path, key, &.{});
     defer direct.deinit(gpa);
     try std.testing.expectEqualSlices(f32, direct.track.samples, got.track.samples);
     try std.testing.expectEqualSlices(f32, &direct.peaks.left, &got.peaks.left);
     // Normalization was applied, and the decoded samples were kept.
     try expect(got.track.samples[0] > got.source[0]);
     try expect(p.take(path, key) == null);
+}
+
+test "a cached track is prepared the same, from the cached values" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeWav(&tmp);
+    defer gpa.free(path);
+
+    const first = try preload.prepare.prepare(gpa, path, key, &.{});
+    defer first.deinit(gpa);
+    var c: preload.prepare.cache.Cache = .{};
+    defer c.deinit(gpa);
+    c.put(gpa, first.entry.?);
+
+    var p: preload.Preloader = .{ .gpa = gpa, .cache = &c };
+    defer p.deinit();
+    p.want(path, key);
+    const second = p.take(path, key).?;
+    defer second.deinit(gpa);
+    try std.testing.expectEqualSlices(f32, first.track.samples, second.track.samples);
+
+    // A made-up gain in the cache is used as it is: nothing is measured again.
+    var fake = first.entry.?;
+    fake.gain_db = -40;
+    const third = try preload.prepare.prepare(gpa, path, key, &.{fake});
+    defer third.deinit(gpa);
+    try expect(third.track.samples[0] < third.source[0] / 50);
+
+    // For another target the gain is calculated anew.
+    var other = key;
+    other.target = -14;
+    const fourth = try preload.prepare.prepare(gpa, path, other, &.{fake});
+    defer fourth.deinit(gpa);
+    try expect(fourth.entry.?.hasGain(-14, 6));
+    try expect(fourth.entry.?.gain_db != -40);
 }
 
 test "a replaced or unwanted result is freed, a failed one is not handed over" {
